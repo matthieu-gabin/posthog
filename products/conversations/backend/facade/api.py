@@ -6,20 +6,18 @@ Slack integration behind contract types so callers never touch slack_sdk or the
 team's Slack credentials directly.
 """
 
+from datetime import datetime
 from typing import Any
 
 from django.conf import settings
 from django.db.models import F
 
+from pydantic.dataclasses import dataclass
 from slack_sdk.errors import SlackApiError
 
 from posthog.models.comment import Comment
 from posthog.models.team import Team
 
-from products.conversations.backend.facade.contracts import (
-    SupportChannel as SupportChannel,
-    TicketSummary as TicketSummary,
-)
 from products.conversations.backend.models import Ticket
 from products.conversations.backend.slack import get_slack_client
 from products.conversations.backend.support_slack_channels import (
@@ -27,6 +25,30 @@ from products.conversations.backend.support_slack_channels import (
     SupportSlackNotConfigured as SupportSlackNotConfigured,
     list_support_bot_channels as _list_support_bot_channels,
 )
+
+
+@dataclass(frozen=True)
+class SupportChannel:
+    """A Slack channel visible to the SupportHog bot."""
+
+    id: str
+    name: str
+    is_member: bool
+
+
+@dataclass(frozen=True)
+class TicketSummary:
+    """A support ticket, reduced to what an account's tickets list renders.
+
+    A frozen contract type — no ORM objects or slack_sdk types cross the boundary.
+    """
+
+    id: str
+    ticket_number: int
+    status: str
+    last_message_at: datetime | None
+    last_message_text: str | None
+    deep_link: str
 
 
 class SupportMessageSendError(Exception):
