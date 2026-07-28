@@ -98,9 +98,9 @@ export function MetricFromInsightModal({ insightShortId, insightName }: MetricFr
                         info="A unique identifier for the metric, like monthly_active_users."
                     >
                         <LemonInput
-                            value={effectiveName}
+                            value={name}
                             onChange={setName}
-                            placeholder="monthly_active_users"
+                            placeholder={prefilledName || 'monthly_active_users'}
                             autoFocus
                         />
                     </LemonField.Pure>
