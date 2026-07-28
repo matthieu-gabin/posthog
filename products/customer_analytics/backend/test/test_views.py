@@ -2683,3 +2683,47 @@ class TestAccountSupportTicketViewSet(APIBaseTest):
 
         self.assertEqual(status.HTTP_200_OK, response.status_code, response.json())
         self.assertEqual(response.json(), [])
+
+    def test_member_denied_ticket_resource_gets_403(self):
+        # Ticket previews cross in from the conversations product; an account viewer whose
+        # ticket resource access is "none" must not read them through this account route.
+        self.organization.available_product_features = [
+            {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL}
+        ]
+        self.organization.save()
+        member = User.objects.create_and_join(self.organization, "ticket-denied@posthog.com", "testtest")
+        membership = OrganizationMembership.objects.get(user=member, organization=self.organization)
+        AccessControl.objects.create(
+            team=self.team,
+            resource="ticket",
+            resource_id=None,
+            access_level="none",
+            organization_member=membership,
+        )
+        self.client.force_login(member)
+
+        response = self.client.get(self.endpoint)
+
+        self.assertEqual(status.HTTP_403_FORBIDDEN, response.status_code, response.json())
+
+    @parameterized.expand(
+        [
+            ("account_read_only", ["account:read"], status.HTTP_403_FORBIDDEN),
+            ("with_ticket_read", ["account:read", "ticket:read"], status.HTTP_200_OK),
+        ]
+    )
+    def test_scoped_token_requires_ticket_read(self, _name, scopes, expected):
+        # The action returns ticket data, so an account-scoped token must also carry ticket:read.
+        value = generate_random_token_personal()
+        PersonalAPIKey.objects.create(
+            label="scoped",
+            user=self.user,
+            secure_value=hash_key_value(value),
+            scopes=scopes,
+            scoped_teams=[],
+            scoped_organizations=[],
+        )
+
+        response = self.client.get(self.endpoint, HTTP_AUTHORIZATION=f"Bearer {value}")
+
+        self.assertEqual(expected, response.status_code, response.json())

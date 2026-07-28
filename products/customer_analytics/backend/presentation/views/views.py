@@ -13,6 +13,7 @@ pydantic-error formatting, and activity logging live behind the facade.
 from __future__ import annotations
 
 import json
+import builtins
 from dataclasses import asdict
 from typing import Any, cast
 from uuid import UUID
@@ -970,14 +971,29 @@ class AccountViewSet(
             raise PermissionDenied()
         return Response(AccountSerializer(instance=account).data)
 
+    # builtins.list because the viewset's own `list` action shadows the builtin in class scope.
+    def dangerously_get_required_scopes(self, request: Request, view: Any) -> builtins.list[str] | None:
+        # Used for the AccessControlViewSetMixin
+        mixin_result = super().dangerously_get_required_scopes(request, view)
+        if mixin_result is not None:
+            return mixin_result
+        # support_tickets returns ticket data from the conversations product, so a scoped
+        # token needs ticket:read on top of account:read.
+        if self.action == "support_tickets":
+            return ["account:read", "ticket:read"]
+        return None
+
     @extend_schema(parameters=[_ACCOUNT_ID_PARAM], responses={200: SupportTicketSerializer(many=True)})
     @action(methods=["GET"], detail=True, pagination_class=None)
     def support_tickets(self, request: Request, *args, **kwargs) -> Response:
-        tickets = api.get_account_support_tickets(
-            self.team_id,
-            self.kwargs["pk"],
-            user_access_control=self.user_access_control,
-        )
+        try:
+            tickets = api.get_account_support_tickets(
+                self.team_id,
+                self.kwargs["pk"],
+                user_access_control=self.user_access_control,
+            )
+        except api.ResourceForbiddenError:
+            raise PermissionDenied()
         if tickets is None:
             return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response(SupportTicketSerializer(instance=tickets, many=True).data)
