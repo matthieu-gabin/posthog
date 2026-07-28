@@ -21,11 +21,34 @@ from typing import Any
 import requests
 from requests import PreparedRequest, Response
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import InvalidHeader
 from urllib3.util.retry import Retry
 
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.http.observer import record_request
 
-DEFAULT_RETRY = Retry(
+
+class _LenientRetryAfterRetry(Retry):
+    """`Retry` that tolerates non-conformant `Retry-After` header values.
+
+    RFC 9110 requires `Retry-After` to be an integer delay-seconds or an
+    HTTP-date, and urllib3's default parsing raises `InvalidHeader` on
+    anything else. Some upstream APIs send fractional seconds (e.g. "0.129")
+    instead, which otherwise turns a should-be-transient rate limit into a
+    hard failure for every source using this retry policy.
+    """
+
+    def parse_retry_after(self, retry_after: str) -> float:
+        try:
+            return super().parse_retry_after(retry_after)
+        except InvalidHeader:
+            try:
+                seconds = float(retry_after)
+            except ValueError:
+                return 0.0
+            return max(seconds, 0.0)
+
+
+DEFAULT_RETRY = _LenientRetryAfterRetry(
     total=3,
     backoff_factor=0.5,
     status_forcelist=(429, 500, 502, 503, 504),
