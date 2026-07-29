@@ -216,6 +216,7 @@ __APP_CONCURRENT_QUERY_PER_ORG: Optional[RateLimit] = None
 __APP_CONCURRENT_DASHBOARD_QUERIES_PER_ORG: Optional[RateLimit] = None
 __MATERIALIZED_ENDPOINTS_CONCURRENT_QUERY_PER_TEAM: Optional[RateLimit] = None
 __EVENTS_LIST_CONCURRENT_QUERY_PER_TEAM: Optional[RateLimit] = None
+__LLM_ANALYTICS_CONCURRENT_QUERIES: Optional[RateLimit] = None
 
 
 def get_api_team_rate_limiter():
@@ -373,6 +374,39 @@ def get_events_list_rate_limiter():
             retry_timeout=30.0,
         )
     return __EVENTS_LIST_CONCURRENT_QUERY_PER_TEAM
+
+
+def get_llm_analytics_rate_limiter():
+    """
+    Limits concurrent background AI observability queries (ClickHouseUser.LLM_ANALYTICS).
+
+    Unlike the limiters above, the slots are global rather than per team or per org. The resource
+    being protected is the ClickHouse user's server-side concurrency cap, which every team's
+    queries draw from, so a per-team budget would not bound the total. The three AIO products fan
+    out per team across several worker replicas, so the budget also has to be shared: Redis holds
+    it, where a per-process asyncio.Semaphore could only bound one worker.
+    """
+    global __LLM_ANALYTICS_CONCURRENT_QUERIES
+    if __LLM_ANALYTICS_CONCURRENT_QUERIES is None:
+        __LLM_ANALYTICS_CONCURRENT_QUERIES = RateLimit(
+            max_concurrency=settings.CLICKHOUSE_LLM_ANALYTICS_MAX_CONCURRENT_QUERIES,
+            applicable=lambda *args, **kwargs: not TEST,
+            limit_name="llm_analytics_background",
+            get_task_name=lambda *args, **kwargs: "llm_analytics:query:background",
+            get_task_id=lambda *args, **kwargs: kwargs.get("task_id") or generate_short_id(),
+            # Longer than the 600s QUERY_ASYNC ClickHouse timeout, so a worker dying mid-query
+            # cannot free its slot while the query it stands for is still running on the cluster.
+            ttl=900,
+            # Wait for a slot rather than failing. These are background jobs, and blocking here is
+            # cheaper than letting the query reach ClickHouse, get rejected at the concurrency cap,
+            # and come back around through a Temporal activity retry.
+            retry=0.25,
+            # Stays well under the tightest AIO activity heartbeat timeout (30s, trace clustering's
+            # emit step) so time spent waiting for a slot can never read as a dead worker. Past
+            # this the query still gets its Temporal retry, just without occupying the cluster.
+            retry_timeout=10.0,
+        )
+    return __LLM_ANALYTICS_CONCURRENT_QUERIES
 
 
 class ConcurrencyLimitExceeded(Exception):

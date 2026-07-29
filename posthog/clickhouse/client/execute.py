@@ -4,7 +4,7 @@ import types
 import logging
 import threading
 import traceback
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
 from functools import lru_cache
@@ -26,6 +26,7 @@ from posthog.clickhouse.client.connection import (
     get_default_clickhouse_workload_type,
 )
 from posthog.clickhouse.client.escape import substitute_params
+from posthog.clickhouse.client.limit import get_llm_analytics_rate_limiter
 from posthog.clickhouse.client.tracing import trace_clickhouse_query_decorator
 from posthog.clickhouse.query_tagging import (
     Feature,
@@ -95,6 +96,18 @@ _KILL_SWITCH_EXEMPT_USERS = frozenset(
         ClickHouseUser.MIGRATIONS,
         ClickHouseUser.OPS,
         ClickHouseUser.BILLING,
+    }
+)
+
+# Callers that explicitly ask for one of these low-cost users (schema introspection and other
+# metadata lookups) are exempt from the product-based ch_user override below. These queries are
+# cheap and frequent, so routing them onto a product's constrained ClickHouse user would exhaust
+# that scarce budget and break the product's real queries. get_enabled_materialized_columns runs
+# during HogQL compilation, so without this every product query would drag one along.
+_PRODUCT_OVERRIDE_EXEMPT_USERS = frozenset(
+    {
+        ClickHouseUser.HOGQL,
+        ClickHouseUser.META,
     }
 )
 
@@ -255,6 +268,22 @@ class ClickHouseExternalTable(TypedDict):
     data: list[dict[str, Any]]
 
 
+@contextmanager
+def _admission_control(ch_user: ClickHouseUser, team_id: Optional[int]) -> Iterator[None]:
+    """Holds a concurrency slot for background AI observability queries, a no-op for everyone else.
+
+    Sits here rather than at the call sites so it cannot be bypassed: the ch_user routing above is
+    already central, and a limiter that only covers today's callers would leave the next AIO
+    workflow with a dedicated user but no budget — the same asymmetry that caused this problem.
+    """
+    if ch_user != ClickHouseUser.LLM_ANALYTICS:
+        yield
+        return
+
+    with get_llm_analytics_rate_limiter().run(team_id=team_id):
+        yield
+
+
 @patchable
 @trace_clickhouse_query_decorator
 def sync_execute(
@@ -393,12 +422,19 @@ def sync_execute(
 
     add_fallback_query_tags(tags)
 
-    if tags.product == Product.MAX_AI or tags.service_name == "temporal-worker-max-ai":
-        ch_user = ClickHouseUser.MAX_AI
-    elif tags.product == Product.ENDPOINTS:
-        ch_user = ClickHouseUser.ENDPOINTS
-    elif tags.product == Product.BILLING:
-        ch_user = ClickHouseUser.BILLING
+    if ch_user not in _PRODUCT_OVERRIDE_EXEMPT_USERS:
+        if tags.product == Product.MAX_AI or tags.service_name == "temporal-worker-max-ai":
+            ch_user = ClickHouseUser.MAX_AI
+        elif tags.product == Product.ENDPOINTS:
+            ch_user = ClickHouseUser.ENDPOINTS
+        elif tags.product == Product.BILLING:
+            ch_user = ClickHouseUser.BILLING
+        elif tags.product == Product.LLM_ANALYTICS and tags.kind == "temporal":
+            # Only the background workflows, not the interactive AI observability API — those share
+            # this product tag but belong on APP, and putting request latency behind a batch budget
+            # would be the same starvation in reverse. update_query_tags_with_temporal_info above is
+            # what makes kind reliable here.
+            ch_user = ClickHouseUser.LLM_ANALYTICS
 
     # To humans and bots reading this, you might be tempted to add a catch-all tag to avoid
     # hitting this error. Please don't do this. This error is to let us know about queries
@@ -457,53 +493,56 @@ def sync_execute(
             settings["use_hedged_requests"] = "0"
         else:
             settings["use_hedged_requests"] = "1" if get_hedged_app_queries_enabled() else "0"
-    start_time = perf_counter()
+    # Outside the try below: being turned away at the gate is backpressure, not a query error, so
+    # it must not land in QUERY_ERROR_COUNTER or be dressed up as a ClickHouse failure.
+    with _admission_control(ch_user, team_id):
+        start_time = perf_counter()
 
-    try:
-        QUERY_STARTED_COUNTER.labels(
-            team_id=str(team_id or ""),
-            access_method=tags.access_method or "other",
-            chargeable=str(tags.chargeable or "0"),
-        ).inc()
-        with sync_client or get_client_from_pool(workload, team_id, readonly, ch_user) as client:
-            result = client.execute(
-                prepared_sql,
-                params=prepared_args,
-                settings=settings,
-                with_column_types=with_column_types,
-                query_id=query_id,
-                external_tables=external_tables,
-            )
-            if (
-                "INSERT INTO" in prepared_sql
-                and hasattr(client, "last_query")
-                and client.last_query.progress.written_rows > 0
-            ):
-                result = client.last_query.progress.written_rows
-    except Exception as e:
-        exception_type = clickhouse_error_type(e)
-        QUERY_ERROR_COUNTER.labels(
-            exception_type=exception_type,
-            query_type=query_type,
-            workload=workload.value if workload else "None",
-            chargeable=str(tags.chargeable or "0"),
-        ).inc()
-        err = wrap_clickhouse_query_error(e)
-        raise err from e
-    finally:
-        execution_time = perf_counter() - start_time
+        try:
+            QUERY_STARTED_COUNTER.labels(
+                team_id=str(team_id or ""),
+                access_method=tags.access_method or "other",
+                chargeable=str(tags.chargeable or "0"),
+            ).inc()
+            with sync_client or get_client_from_pool(workload, team_id, readonly, ch_user) as client:
+                result = client.execute(
+                    prepared_sql,
+                    params=prepared_args,
+                    settings=settings,
+                    with_column_types=with_column_types,
+                    query_id=query_id,
+                    external_tables=external_tables,
+                )
+                if (
+                    "INSERT INTO" in prepared_sql
+                    and hasattr(client, "last_query")
+                    and client.last_query.progress.written_rows > 0
+                ):
+                    result = client.last_query.progress.written_rows
+        except Exception as e:
+            exception_type = clickhouse_error_type(e)
+            QUERY_ERROR_COUNTER.labels(
+                exception_type=exception_type,
+                query_type=query_type,
+                workload=workload.value if workload else "None",
+                chargeable=str(tags.chargeable or "0"),
+            ).inc()
+            err = wrap_clickhouse_query_error(e)
+            raise err from e
+        finally:
+            execution_time = perf_counter() - start_time
 
-        QUERY_FINISHED_COUNTER.labels(
-            team_id=str(team_id or ""),
-            access_method=tags.access_method or "other",
-            chargeable=str(tags.chargeable or "0"),
-        ).inc()
+            QUERY_FINISHED_COUNTER.labels(
+                team_id=str(team_id or ""),
+                access_method=tags.access_method or "other",
+                chargeable=str(tags.chargeable or "0"),
+            ).inc()
 
-        if query_counter := getattr(thread_local_storage, "query_counter", None):
-            query_counter.total_query_time += execution_time
+            if query_counter := getattr(thread_local_storage, "query_counter", None):
+                query_counter.total_query_time += execution_time
 
-        if app_settings.SHELL_PLUS_PRINT_SQL:
-            print("Execution time: %.6fs" % (execution_time,))  # noqa T201
+            if app_settings.SHELL_PLUS_PRINT_SQL:
+                print("Execution time: %.6fs" % (execution_time,))  # noqa T201
 
     return result
 

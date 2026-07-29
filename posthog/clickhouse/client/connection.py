@@ -70,6 +70,11 @@ class ClickHouseUser(StrEnum):
     META = "meta"
     MESSAGING = "messaging"  # a.k.a. behavioral cohorts
     MAX_AI = "max_ai"  # llm/a
+    # Background AI observability queries (trace summarization, clustering, eval reports). Their
+    # Temporal fan-out grows with the number of teams, so they get their own budget instead of
+    # competing for DEFAULT's with every other offline consumer. Interactive AI observability
+    # requests stay on APP — see the routing in client/execute.py.
+    LLM_ANALYTICS = "llm_analytics"
     ERROR_TRACKING = "error_tracking"
     ENDPOINTS = "endpoints"
     BILLING = "billing"

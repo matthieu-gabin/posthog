@@ -420,6 +420,21 @@ with suppress(Exception):
     as_json = json.loads(os.getenv("API_QUERIES_PER_TEAM", "{}"))
     API_QUERIES_PER_TEAM = {int(k): int(v) for k, v in as_json.items()}
 
+# Fleet-wide cap on concurrent ClickHouse queries from background AI observability Temporal
+# workflows (ClickHouseUser.LLM_ANALYTICS). Unlike the per-worker asyncio semaphores in
+# temporal/messaging and temporal/data_modeling, this budget is held in Redis, so it covers every
+# worker replica and every AIO product at once — the fan-out that exhausted the default user's
+# 30-query server-side cap spans all of them.
+#
+# Note the two budgets are not the same shape: ClickHouse enforces
+# max_concurrent_queries_for_user per node, while this one is fleet-wide, so it should stay at or
+# below the per-node cap for the guarantee to mean anything. Sized to leave headroom under 30
+# while llm_analytics still falls back to the default user's credentials (messaging takes 10,
+# data_modeling 10). Once the user exists with its own profile, raise this toward that value.
+CLICKHOUSE_LLM_ANALYTICS_MAX_CONCURRENT_QUERIES: int = get_from_env(
+    "CLICKHOUSE_LLM_ANALYTICS_MAX_CONCURRENT_QUERIES", 8, type_cast=int
+)
+
 _clickhouse_http_protocol = "http://"
 _clickhouse_http_port = "8123"
 if CLICKHOUSE_SECURE:
