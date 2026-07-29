@@ -175,6 +175,23 @@ def extract_posthog_use_bedrock_fallback_from_headers(request: Request) -> bool 
     )
 
 
+def rebuild_request_context(product: str) -> None:
+    """Replace the request context while carrying forward fields set earlier in the request lifecycle.
+
+    Used by ``handle_llm_request`` once the routed product is known; must carry every field
+    populated by ``apply_posthog_context_from_headers`` or later stages silently lose it.
+    """
+    set_request_context(
+        RequestContext(
+            request_id=get_request_id(),
+            product=product,
+            posthog_properties=get_posthog_properties(),
+            posthog_flags=get_posthog_flags(),
+            traceparent_trace_id=get_traceparent_trace_id(),
+        )
+    )
+
+
 def apply_posthog_context_from_headers(request: Request) -> None:
     properties = extract_posthog_properties_from_headers(request)
     flags = extract_posthog_flags_from_headers(request)
